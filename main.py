@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-KUMO — Discord bot (Gemini), ngobrol natural. Ringan untuk hosting 512MB RAM.
+KUMO — Discord bot (Gemini), ngobrol natural & multi-server. Ringan untuk hosting 512MB RAM.
 Jalankan:  python main.py
 
 Member cukup ngetik biasa:
@@ -11,10 +11,9 @@ Member cukup ngetik biasa:
   "kumo stop"                    -> berhenti menemani / stop interaksi bot
 Di channel ai-chat / general Kumo juga nimbrung sendiri (kadang me-reply).
 
-Command (khusus owner/admin): /kumo aktif | nonaktif | status | role | role_tambah | model | apikey
+Command (khusus owner/admin): /kumo aktif | nonaktif | status | role | role_tambah | model | apikey | sync
 """
 import asyncio
-import json
 import logging
 import os
 import random
@@ -47,13 +46,20 @@ def load_dotenv(path=".env"):
 
 load_dotenv()
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    datefmt="%H:%M:%S",
+)
+log = logging.getLogger("kumo")
+
 DISCORD_TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
 GEMINI_API_KEY_ENV = os.environ.get("GEMINI_API_KEY", "").strip()
 OWNER_IDS = {int(x) for x in os.environ.get("OWNER_IDS", "").replace(" ", "").split(",") if x.isdigit()}
 DATA_DIR = os.environ.get("DATA_DIR", "data")
 DEFAULT_MODEL = os.environ.get("MODEL", "gemini-3.5-flash-lite").strip()
 NIMBRUNG_PCT = max(0, min(100, int(os.environ.get("NIMBRUNG_PCT", "100") or 100)))
-SESSION_SECONDS = max(1, int(os.environ.get("SESSION_MINUTES", "10") or 10)) * 60  # lama "sesi ngobrol" setelah nama disebut
+SESSION_SECONDS = max(1, int(os.environ.get("SESSION_MINUTES", "10") or 10)) * 60
 
 # Pengaturan interaksi antar-bot (0 = lanjut terus tanpa batas giliran)
 ALLOW_BOTS = os.environ.get("ALLOW_BOTS", "1").strip() == "1"
@@ -61,13 +67,12 @@ ALLOWED_BOT_IDS = {int(x) for x in os.environ.get("ALLOWED_BOT_IDS", "").replace
 BOT_MAX_TURNS = int(os.environ.get("BOT_MAX_TURNS", "0") or 0)
 BOT_COOLDOWN = float(os.environ.get("BOT_COOLDOWN", "3") or 3)
 
-CHAT_KEYWORDS = ("ai-chat", "general")   # channel zona nimbrung (nama mengandung kata ini)
-MAX_HISTORY = 12                         # pesan terakhir yang dikirim ke Gemini
-KEEP_PER_CHANNEL = 30                    # pesan yang disimpan per channel
-NIMBRUNG_COOLDOWN = float(os.environ.get("NIMBRUNG_COOLDOWN", "2") or 2)  # detik antar percobaan nimbrung per channel
+_RAW_CH = os.environ.get("CHAT_CHANNELS", "ai-chat,general").strip()
+CHAT_KEYWORDS = tuple(x.strip().lower() for x in _RAW_CH.split(",") if x.strip()) or ("ai-chat", "general")
+MAX_HISTORY = 12
+KEEP_PER_CHANNEL = 30
+NIMBRUNG_COOLDOWN = float(os.environ.get("NIMBRUNG_COOLDOWN", "2") or 2)
 MAX_COMPANIONS = 5
-
-log = logging.getLogger("kumo")
 
 # ------------------------------------------------------------------
 # Persona bawaan (role milikmu tambahkan lewat /kumo role_tambah)
@@ -370,7 +375,20 @@ class Kumo(discord.Client):
         await super().close()
 
     async def on_ready(self):
-        print(f"Login sebagai {self.user} (id {self.user.id}) — Kumo online ({len(self.guilds)} server). Model: {self.model()}")
+        servers = ", ".join(f"{g.name} ({g.id})" for g in self.guilds) or "belum ada server"
+        log.info(
+            "Login sebagai %s (id %s) — Kumo online di %d server: %s. Model: %s",
+            self.user, self.user.id, len(self.guilds), servers, self.model()
+        )
+
+    async def on_guild_join(self, guild: discord.Guild):
+        log.info("Kumo bergabung ke server baru: %s (id %s)", guild.name, guild.id)
+        try:
+            self.tree.copy_global_to(guild=guild)
+            await self.tree.sync(guild=guild)
+            log.info("Slash command /kumo berhasil di-sync ke %s", guild.name)
+        except discord.HTTPException as e:
+            log.warning("Gagal sync command ke %s: %s", guild.name, e)
 
     # ---- generate
     def build_system(self, rows, mode, target_name=None):
@@ -408,7 +426,7 @@ class Kumo(discord.Client):
                     await anchor.reply(c, mention_author=mention)
                     continue
                 except discord.HTTPException:
-                    pass  # pesan asli terhapus -> kirim biasa
+                    pass  # pesan asli terhapus / tidak ada Read Message History -> kirim biasa
             await anchor.channel.send(c)
 
     async def deliver(self, anchor, res, silent_error=False, human_delay=False, prefix=""):
@@ -441,12 +459,31 @@ class Kumo(discord.Client):
 
     # ---- helper pesan
     def clean_text(self, m: discord.Message):
-        t = m.clean_content
+        t = m.content or m.clean_content
+        if self.user:
+            t = t.replace(f"<@{self.user.id}>", "").replace(f"<@!{self.user.id}>", "")
+        for u in m.mentions:
+            if not self.user or u.id != self.user.id:
+                t = t.replace(f"<@{u.id}>", f"@{u.display_name}").replace(f"<@!{u.id}>", f"@{u.display_name}")
+        for r in m.role_mentions:
+            t = t.replace(f"<@&{r.id}>", f"@{r.name}")
+        for ch in m.channel_mentions:
+            t = t.replace(f"<#{ch.id}>", f"#{ch.name}")
         if m.guild and m.guild.me:
             t = t.replace(f"@{m.guild.me.display_name}", "")
         if self.user:
             t = t.replace(f"@{self.user.name}", "")
         return t.strip()
+
+    def is_named(self, m: discord.Message, raw: str) -> bool:
+        if NAME_RE.search(raw):
+            return True
+        if m.guild and m.guild.me:
+            nick = m.guild.me.display_name.strip()
+            if nick and nick.lower() != "kumo" and len(nick) >= 2:
+                if re.search(rf"(?<![\w]){re.escape(nick)}(?![\w])", raw, re.I):
+                    return True
+        return False
 
     async def resolve_ref(self, m: discord.Message):
         ref = m.reference
@@ -495,7 +532,7 @@ class Kumo(discord.Client):
         pct = NIMBRUNG_PCT
         if "?" in text or QUESTION_RE.search(text):
             pct = max(pct, 60)
-        if self.humans_active(cid) >= 2:  # beberapa orang lagi saling ngobrol
+        if self.humans_active(cid) >= 2:
             pct = max(pct, 55)
         return pct
 
@@ -509,7 +546,7 @@ class Kumo(discord.Client):
         if not mm:
             return [m.author] if SELF_RE.search(low) else []
         q = mm.group(1).lower()
-        try:  # cari nama di penulis pesan terbaru channel ini
+        try:
             async for msg in m.channel.history(limit=100):
                 a = msg.author
                 if a.id == self.user.id or (a.bot and not self.is_allowed_bot(a)):
@@ -524,6 +561,10 @@ class Kumo(discord.Client):
     # ---- maksud dari bahasa natural
     async def handle_intent(self, m, text):
         body = NAME_RE.sub("", text).strip(" ,.!?\n\t")
+        if m.guild and m.guild.me:
+            nick = m.guild.me.display_name.strip()
+            if nick and nick.lower() != "kumo":
+                body = re.sub(rf"(?<![\w]){re.escape(nick)}(?![\w])", "", body, flags=re.I).strip(" ,.!?\n\t")
         low = body.lower()
         cid = m.channel.id
         now = time.time()
@@ -628,9 +669,20 @@ class Kumo(discord.Client):
         companion = self.companion_for(cid, uid)
         session = self.session_for(cid, uid)
         raw = self.clean_text(m)
-        named = bool(NAME_RE.search(raw))
+        named = self.is_named(m, raw)
         if not (mentioned or replied or named or chat or companion or session):
             return
+
+        # Cek izin kirim pesan di channel ini agar ketahuan kalau channel-nya terkunci
+        if m.guild and m.guild.me:
+            perms = m.channel.permissions_for(m.guild.me)
+            if not (perms.view_channel and perms.send_messages):
+                if mentioned or replied or named:
+                    log.warning(
+                        "Kumo tidak punya izin View/Send Messages di #%s (server: %s)",
+                        getattr(m.channel, "name", cid), m.guild.name
+                    )
+                return
 
         text = raw
         if not text:
@@ -654,7 +706,7 @@ class Kumo(discord.Client):
                     self.bot_paused.discard(cid)
                     if await self.handle_intent(m, text):
                         return
-                self.sessions[key] = now + SESSION_SECONDS   # buka sesi: balasan berikutnya tak perlu nama
+                self.sessions[key] = now + SESSION_SECONDS
                 mode = "direct"
             elif companion:
                 if now - self.last_companion.get(key, 0) < 2:
@@ -705,9 +757,9 @@ class Kumo(discord.Client):
                         self.bot_turns[cid] = self.bot_turns.get(cid, 0) + 1
                         self.last_bot_reply[cid] = time.time()
                     if mode in ("direct", "sesi"):
-                        self.sessions[key] = time.time() + SESSION_SECONDS   # perpanjang sesi
+                        self.sessions[key] = time.time() + SESSION_SECONDS
         except discord.Forbidden:
-            log.warning("Tidak punya izin kirim pesan di #%s", getattr(m.channel, "name", cid))
+            log.warning("Tidak punya izin kirim pesan di #%s (%s)", getattr(m.channel, "name", cid), m.guild.name)
         except Exception:
             log.exception("on_message error")
 
@@ -855,6 +907,15 @@ async def cmd_model(interaction: discord.Interaction, nama: str):
 @admin.command(name="apikey", description="Ganti API key Gemini (form privat)")
 async def cmd_apikey(interaction: discord.Interaction):
     await interaction.response.send_modal(ApiKeyModal())
+
+
+@admin.command(name="sync", description="Sinkronkan slash command /kumo di server ini")
+async def cmd_sync(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    if interaction.guild:
+        bot.tree.copy_global_to(guild=interaction.guild)
+        await bot.tree.sync(guild=interaction.guild)
+    await interaction.followup.send("Command `/kumo` tersinkron di server ini.", ephemeral=True)
 
 
 # ------------------------------------------------------------------
